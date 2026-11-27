@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Mechanism: for each screenshot, pick the smallest colour layout (palette / grey /
-// grey+alpha / RGB / RGBA), then build SIX whole-image filter plans (all-Paeth, all-Up,
+// grey+alpha / RGB / RGBA), then build EIGHT whole-image filter plans (all-Paeth, all-Up,
 // all-Sub, min-|byte| adaptive, entropy-adaptive, Sub/Up/Paeth trio adaptive), compress
 // every plan fully with zlib level 9, keep the smallest, then re-try the winner under
 // several zlib strategies and level 6. Deterministic: fixed comparisons only, no clock,
@@ -239,25 +239,54 @@ function analyze(rgba) {
   return { distinct: seen.size, allOpaque, allGrey, colours: seen };
 }
 
+/** Build the palette layout for a given ordered colour list. */
+function paletteLayout(width, height, rgba, list) {
+  const n = width * height;
+  const indexOf = new Map();
+  const plte = new Uint8Array(list.length * 3);
+  let lastAlpha = -1;
+  for (let e = 0; e < list.length; e++) {
+    const [r, g, b, a] = list[e];
+    indexOf.set((r << 24) | (g << 16) | (b << 8) | a, e);
+    plte[e * 3] = r;
+    plte[e * 3 + 1] = g;
+    plte[e * 3 + 2] = b;
+    if (a !== 255) lastAlpha = e;
+  }
+  const samples = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const key =
+      (rgba[i * 4] << 24) | (rgba[i * 4 + 1] << 16) | (rgba[i * 4 + 2] << 8) | rgba[i * 4 + 3];
+    samples[i] = indexOf.get(key);
+  }
+  let trns = null;
+  if (lastAlpha >= 0) {
+    trns = new Uint8Array(lastAlpha + 1);
+    for (let e = 0; e <= lastAlpha; e++) trns[e] = list[e][3];
+  }
+  return { samples, bpp: 1, colourType: 3, plte, trns };
+}
+
 /**
- * Pick the single smallest sample layout for this image and build its sample buffer.
- * Palette wins when <=256 distinct colours; grey / grey+alpha when R=G=B; RGB when
- * opaque; RGBA otherwise. Returns { samples, bpp, colourType, plte, trns }.
+ * Pick the candidate sample layouts for this image. Palette wins when <=256 distinct
+ * colours (tried in two orders: luminance-sorted and first-seen, since index order
+ * changes filtered deltas); grey / grey+alpha when R=G=B; RGB when opaque; RGBA
+ * otherwise. Returns a list of { samples, bpp, colourType, plte, trns }.
  */
-function buildLayout(width, height, rgba) {
+function buildLayouts(width, height, rgba) {
   const { distinct, allOpaque, allGrey, colours } = analyze(rgba);
   const n = width * height;
 
   if (distinct <= 256) {
-    // Palette, ordered by luminance so neighbouring indices hold similar colours
-    // and filtered index deltas stay small. Tie-break by channel values (deterministic).
-    const list = [...colours].map((key) => [
+    const byKey = (key) => [
       (key >>> 24) & 0xff,
       (key >>> 16) & 0xff,
       (key >>> 8) & 0xff,
       key & 0xff,
-    ]);
-    list.sort((p, q) => {
+    ];
+    // Order 1: luminance-sorted, so neighbouring indices hold similar colours.
+    const lum = [...colours].map(byKey);
+    lum.sort((p, q) => {
       const lp = 299 * p[0] + 587 * p[1] + 114 * p[2];
       const lq = 299 * q[0] + 587 * q[1] + 114 * q[2];
       if (lp !== lq) return lp - lq;
@@ -266,43 +295,32 @@ function buildLayout(width, height, rgba) {
       if (p[2] !== q[2]) return p[2] - q[2];
       return p[3] - q[3];
     });
-    const indexOf = new Map();
-    const plte = new Uint8Array(list.length * 3);
-    let lastAlpha = -1;
-    for (let e = 0; e < list.length; e++) {
-      const [r, g, b, a] = list[e];
-      indexOf.set((r << 24) | (g << 16) | (b << 8) | a, e);
-      plte[e * 3] = r;
-      plte[e * 3 + 1] = g;
-      plte[e * 3 + 2] = b;
-      if (a !== 255) lastAlpha = e;
-    }
-    const samples = new Uint8Array(n);
+    // Order 2: first-seen in scan order (keeps colours that appear together adjacent).
+    const seenOrder = [];
+    const seenSet = new Set();
     for (let i = 0; i < n; i++) {
       const key =
         (rgba[i * 4] << 24) | (rgba[i * 4 + 1] << 16) | (rgba[i * 4 + 2] << 8) | rgba[i * 4 + 3];
-      samples[i] = indexOf.get(key);
+      if (!seenSet.has(key)) {
+        seenSet.add(key);
+        seenOrder.push(byKey(key));
+      }
     }
-    let trns = null;
-    if (lastAlpha >= 0) {
-      trns = new Uint8Array(lastAlpha + 1);
-      for (let e = 0; e <= lastAlpha; e++) trns[e] = list[e][3];
-    }
-    return { samples, bpp: 1, colourType: 3, plte, trns };
+    return [paletteLayout(width, height, rgba, lum), paletteLayout(width, height, rgba, seenOrder)];
   }
 
   if (allGrey) {
     if (allOpaque) {
       const samples = new Uint8Array(n);
       for (let i = 0; i < n; i++) samples[i] = rgba[i * 4];
-      return { samples, bpp: 1, colourType: 0, plte: null, trns: null };
+      return [{ samples, bpp: 1, colourType: 0, plte: null, trns: null }];
     }
     const samples = new Uint8Array(n * 2);
     for (let i = 0; i < n; i++) {
       samples[i * 2] = rgba[i * 4];
       samples[i * 2 + 1] = rgba[i * 4 + 3];
     }
-    return { samples, bpp: 2, colourType: 4, plte: null, trns: null };
+    return [{ samples, bpp: 2, colourType: 4, plte: null, trns: null }];
   }
 
   if (allOpaque) {
@@ -312,10 +330,10 @@ function buildLayout(width, height, rgba) {
       samples[s + 1] = rgba[i * 4 + 1];
       samples[s + 2] = rgba[i * 4 + 2];
     }
-    return { samples, bpp: 3, colourType: 2, plte: null, trns: null };
+    return [{ samples, bpp: 3, colourType: 2, plte: null, trns: null }];
   }
 
-  return { samples: rgba, bpp: 4, colourType: 6, plte: null, trns: null };
+  return [{ samples: rgba, bpp: 4, colourType: 6, plte: null, trns: null }];
 }
 
 // ---- Filter plans ----
@@ -324,8 +342,9 @@ function buildLayout(width, height, rgba) {
 //   0 all-Paeth, 1 all-Up, 2 all-Sub,
 //   3 minsum: per row the filter with the smallest sum of |signed byte|,
 //   4 entropy: per row the filter with the smallest estimated Shannon cost,
-//   5 trio: minsum restricted to {Sub, Up, Paeth}.
-const PLAN_COUNT = 6;
+//   5 trio: minsum restricted to {Sub, Up, Paeth},
+//   6 all-None, 7 all-Average.
+const PLAN_COUNT = 8;
 
 function filterRowInto(type, cur, prev, bpp, out) {
   const n = cur.length;
@@ -404,7 +423,7 @@ function buildPlans(samples, width, height, bpp) {
     if (sums[4] < sums[trioType]) trioType = 4;
     let entType = 0;
     for (let t = 1; t < 5; t++) if (ents[t] < ents[entType]) entType = t;
-    const pick = [4, 2, 1, minType, entType, trioType];
+    const pick = [4, 2, 1, minType, entType, trioType, 0, 3];
     for (let p = 0; p < PLAN_COUNT; p++) {
       const raw = raws[p];
       const o = y * (stride + 1);
@@ -421,43 +440,58 @@ const STRATEGIES = [0, 1, 2, 3];
 
 /** Encode one image's samples into the smallest PNG found by the plan search. */
 function encodeImage(width, height, rgba) {
-  const layout = buildLayout(width, height, rgba);
-  const { samples, bpp, colourType, plte, trns } = layout;
-  const plans = buildPlans(samples, width, height, bpp);
-
-  const overhead = 8 + 25 + (plte ? 12 + plte.length : 0) + (trns ? 12 + trns.length : 0) + 12;
-  let bestRaw = null;
-  let bestIdat = null;
+  let bestPng = null;
   let bestSize = Infinity;
 
-  // Round 1: every plan, zlib level 9, default strategy.
-  for (let p = 0; p < PLAN_COUNT; p++) {
-    const idat = deflateSync(plans[p], { level: 9 });
-    const size = overhead + idat.length;
-    if (size < bestSize) {
-      bestSize = size;
-      bestRaw = plans[p];
-      bestIdat = idat;
+  for (const layout of buildLayouts(width, height, rgba)) {
+    const { samples, bpp, colourType, plte, trns } = layout;
+    const plans = buildPlans(samples, width, height, bpp);
+
+    const overhead =
+      8 + 25 + (plte ? 12 + plte.length : 0) + (trns ? 12 + trns.length : 0) + 12;
+    let bestRaw = null;
+    let bestIdat = null;
+    let bestLayoutSize = Infinity;
+
+    // Round 1: every plan, zlib level 9, default strategy.
+    for (let p = 0; p < PLAN_COUNT; p++) {
+      const idat = deflateSync(plans[p], { level: 9 });
+      const size = overhead + idat.length;
+      if (size < bestLayoutSize) {
+        bestLayoutSize = size;
+        bestRaw = plans[p];
+        bestIdat = idat;
+      }
+    }
+
+    // Round 2: the winning plan under the other zlib strategies, level 6, memLevel 9.
+    for (const strategy of STRATEGIES) {
+      if (strategy === 0) continue;
+      const idat = deflateSync(bestRaw, { level: 9, strategy });
+      const size = overhead + idat.length;
+      if (size < bestLayoutSize) {
+        bestLayoutSize = size;
+        bestIdat = idat;
+      }
+    }
+    const idat6 = deflateSync(bestRaw, { level: 6 });
+    if (overhead + idat6.length < bestLayoutSize) {
+      bestLayoutSize = overhead + idat6.length;
+      bestIdat = idat6;
+    }
+    const idatM = deflateSync(bestRaw, { level: 9, memLevel: 9 });
+    if (overhead + idatM.length < bestLayoutSize) {
+      bestLayoutSize = overhead + idatM.length;
+      bestIdat = idatM;
+    }
+
+    if (bestLayoutSize < bestSize) {
+      bestSize = bestLayoutSize;
+      bestPng = pngFile(width, height, colourType, plte, trns, bestIdat);
     }
   }
 
-  // Round 2: the winning plan under the other zlib strategies and level 6.
-  for (const strategy of STRATEGIES) {
-    if (strategy === 0) continue;
-    const idat = deflateSync(bestRaw, { level: 9, strategy });
-    const size = overhead + idat.length;
-    if (size < bestSize) {
-      bestSize = size;
-      bestIdat = idat;
-    }
-  }
-  const idat6 = deflateSync(bestRaw, { level: 6 });
-  if (overhead + idat6.length < bestSize) {
-    bestSize = overhead + idat6.length;
-    bestIdat = idat6;
-  }
-
-  return pngFile(width, height, colourType, plte, trns, bestIdat);
+  return bestPng;
 }
 
 // ---- Main: /input/<id>/image.png -> /output/<id>/image.png ----
