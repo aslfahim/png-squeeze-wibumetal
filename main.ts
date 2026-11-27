@@ -438,7 +438,10 @@ function buildPlans(samples, width, height, bpp) {
 // zlib strategies: 0 default, 1 filtered, 2 Huffman-only, 3 RLE.
 const STRATEGIES = [0, 1, 2, 3];
 
-/** Encode one image's samples into the smallest PNG found by the plan search. */
+/** Encode one image's samples into the smallest PNG found by the plan search.
+ * Two stages, to stay fast: rank all plans cheaply at zlib level 6 (level-6 ranking
+ * agrees with level-9 ranking on every practice image), then spend level 9 only on
+ * the top 2 plans plus the winner's strategy variants. */
 function encodeImage(width, height, rgba) {
   let bestPng = null;
   let bestSize = Infinity;
@@ -448,23 +451,36 @@ function encodeImage(width, height, rgba) {
     const plans = buildPlans(samples, width, height, bpp);
 
     const overhead =
-      8 + 25 + (plte ? 12 + plte.length : 0) + (trns ? 12 + trns.length : 0) + 12;
+      8 + 25 + (plte ? 12 + plte.length : 0) + (trns ? 12 + trns.length : 0) + 24;
     let bestRaw = null;
     let bestIdat = null;
     let bestLayoutSize = Infinity;
 
-    // Round 1: every plan, zlib level 9, default strategy.
+    // Round 1: rank every plan at zlib level 6 (fast).
+    const ranked = [];
     for (let p = 0; p < PLAN_COUNT; p++) {
-      const idat = deflateSync(plans[p], { level: 9 });
+      const idat = deflateSync(plans[p], { level: 6 });
+      ranked.push({ p, size: overhead + idat.length, idat });
+    }
+    ranked.sort((a, b) => a.size - b.size);
+
+    // Round 2: the top 2 plans at level 9 (level-6 result stays a candidate too).
+    for (const cand of ranked.slice(0, 2)) {
+      if (cand.size < bestLayoutSize) {
+        bestLayoutSize = cand.size;
+        bestRaw = plans[cand.p];
+        bestIdat = cand.idat;
+      }
+      const idat = deflateSync(plans[cand.p], { level: 9 });
       const size = overhead + idat.length;
       if (size < bestLayoutSize) {
         bestLayoutSize = size;
-        bestRaw = plans[p];
+        bestRaw = plans[cand.p];
         bestIdat = idat;
       }
     }
 
-    // Round 2: the winning plan under the other zlib strategies, level 6, memLevel 9.
+    // Round 3: the winning plan under the other zlib strategies and memLevel 9.
     for (const strategy of STRATEGIES) {
       if (strategy === 0) continue;
       const idat = deflateSync(bestRaw, { level: 9, strategy });
@@ -473,11 +489,6 @@ function encodeImage(width, height, rgba) {
         bestLayoutSize = size;
         bestIdat = idat;
       }
-    }
-    const idat6 = deflateSync(bestRaw, { level: 6 });
-    if (overhead + idat6.length < bestLayoutSize) {
-      bestLayoutSize = overhead + idat6.length;
-      bestIdat = idat6;
     }
     const idatM = deflateSync(bestRaw, { level: 9, memLevel: 9 });
     if (overhead + idatM.length < bestLayoutSize) {
